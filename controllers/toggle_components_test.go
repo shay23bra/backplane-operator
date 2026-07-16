@@ -1462,206 +1462,150 @@ func (m *mockErrorClient) Delete(ctx context.Context, obj client.Object, opts ..
 	return m.Client.Delete(ctx, obj, opts...)
 }
 
-func Test_deleteMaestroNamespace_GetError(t *testing.T) {
-	scheme := runtime.NewScheme()
-	corev1.AddToScheme(scheme)
-
-	cl := fake.NewClientBuilder().WithScheme(scheme).Build()
-	mockCl := &mockErrorClient{
-		Client: cl,
-		getErrors: map[types.NamespacedName]error{
-			{Name: "maestro"}: apierrors.NewInternalError(fmt.Errorf("connection refused")),
+func Test_deleteMaestroNamespace_Errors(t *testing.T) {
+	tests := []struct {
+		name           string
+		existingObjs   []client.Object
+		getErrors      map[types.NamespacedName]error
+		deleteErrors   map[types.NamespacedName]error
+		wantErrContain string
+	}{
+		{
+			name: "Get error must propagate to reconciliation loop",
+			getErrors: map[types.NamespacedName]error{
+				{Name: "maestro"}: apierrors.NewInternalError(fmt.Errorf("connection refused")),
+			},
+			wantErrContain: "failed to get maestro namespace",
+		},
+		{
+			name:         "Delete error must propagate to reconciliation loop",
+			existingObjs: []client.Object{&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "maestro"}}},
+			deleteErrors: map[types.NamespacedName]error{
+				{Name: "maestro"}: apierrors.NewInternalError(fmt.Errorf("etcd timeout")),
+			},
+			wantErrContain: "failed to delete maestro namespace",
 		},
 	}
 
-	r := &MultiClusterEngineReconciler{
-		Client: mockCl,
-		Scheme: scheme,
-	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			corev1.AddToScheme(scheme)
 
-	err := r.deleteMaestroNamespace(context.TODO())
-	if err == nil {
-		t.Fatal("Expected error when Get fails with non-NotFound error")
-	}
-	if !strings.Contains(err.Error(), "failed to get maestro namespace") {
-		t.Errorf("Expected wrapped error message, got: %v", err)
+			builder := fake.NewClientBuilder().WithScheme(scheme)
+			if len(tt.existingObjs) > 0 {
+				builder = builder.WithObjects(tt.existingObjs...)
+			}
+
+			mockCl := &mockErrorClient{
+				Client:       builder.Build(),
+				getErrors:    tt.getErrors,
+				deleteErrors: tt.deleteErrors,
+			}
+
+			r := &MultiClusterEngineReconciler{Client: mockCl, Scheme: scheme}
+
+			err := r.deleteMaestroNamespace(context.TODO())
+			if err == nil {
+				t.Fatalf("Client error must propagate so the reconciliation loop can retry, but got nil")
+			}
+			if !strings.Contains(err.Error(), tt.wantErrContain) {
+				t.Errorf("Error must wrap upstream failure with context for debugging.\nWant substring: %q\nGot: %v", tt.wantErrContain, err)
+			}
+		})
 	}
 }
 
-func Test_deleteMaestroNamespace_DeleteError(t *testing.T) {
-	scheme := runtime.NewScheme()
-	corev1.AddToScheme(scheme)
-
-	existingNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "maestro"}}
-	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existingNS).Build()
-	mockCl := &mockErrorClient{
-		Client: cl,
-		deleteErrors: map[types.NamespacedName]error{
-			{Name: "maestro"}: apierrors.NewInternalError(fmt.Errorf("etcd timeout")),
+func Test_ensureNoMaestro_Errors(t *testing.T) {
+	tests := []struct {
+		name           string
+		extraObjs      []client.Object
+		createRoute    bool
+		getErrors      map[types.NamespacedName]error
+		deleteErrors   map[types.NamespacedName]error
+		wantErrContain string
+	}{
+		{
+			name: "ConfigMap Get error must propagate to reconciliation loop",
+			getErrors: map[types.NamespacedName]error{
+				{Name: "grpc-server-config", Namespace: "open-cluster-management-hub"}: apierrors.NewInternalError(fmt.Errorf("api server unavailable")),
+			},
+			wantErrContain: "failed to get grpc-server-config ConfigMap",
+		},
+		{
+			name: "ConfigMap Delete error must propagate to reconciliation loop",
+			extraObjs: []client.Object{
+				&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "grpc-server-config", Namespace: "open-cluster-management-hub"}},
+			},
+			deleteErrors: map[types.NamespacedName]error{
+				{Name: "grpc-server-config", Namespace: "open-cluster-management-hub"}: apierrors.NewInternalError(fmt.Errorf("etcd timeout")),
+			},
+			wantErrContain: "failed to delete grpc-server-config ConfigMap",
+		},
+		{
+			name: "Route Get error must propagate to reconciliation loop",
+			getErrors: map[types.NamespacedName]error{
+				{Name: "grpc-server", Namespace: "open-cluster-management-hub"}: apierrors.NewInternalError(fmt.Errorf("api server unavailable")),
+			},
+			wantErrContain: "failed to get grpc-server Route",
+		},
+		{
+			name:        "Route Delete error must propagate to reconciliation loop",
+			createRoute: true,
+			deleteErrors: map[types.NamespacedName]error{
+				{Name: "grpc-server", Namespace: "open-cluster-management-hub"}: apierrors.NewInternalError(fmt.Errorf("etcd timeout")),
+			},
+			wantErrContain: "failed to delete grpc-server Route",
 		},
 	}
 
-	r := &MultiClusterEngineReconciler{
-		Client: mockCl,
-		Scheme: scheme,
-	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			corev1.AddToScheme(scheme)
+			backplanev1.AddToScheme(scheme)
 
-	err := r.deleteMaestroNamespace(context.TODO())
-	if err == nil {
-		t.Fatal("Expected error when Delete fails with non-NotFound error")
-	}
-	if !strings.Contains(err.Error(), "failed to delete maestro namespace") {
-		t.Errorf("Expected wrapped error message, got: %v", err)
-	}
-}
+			mce := &backplanev1.MultiClusterEngine{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-mce"},
+				Spec:       backplanev1.MultiClusterEngineSpec{TargetNamespace: "test-ns"},
+			}
 
-func Test_ensureNoMaestro_ConfigMapGetError(t *testing.T) {
-	scheme := runtime.NewScheme()
-	corev1.AddToScheme(scheme)
-	backplanev1.AddToScheme(scheme)
+			objs := []client.Object{mce}
+			objs = append(objs, tt.extraObjs...)
 
-	mce := &backplanev1.MultiClusterEngine{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-mce"},
-		Spec:       backplanev1.MultiClusterEngineSpec{TargetNamespace: "test-ns"},
-	}
+			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
 
-	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mce).Build()
-	mockCl := &mockErrorClient{
-		Client: cl,
-		getErrors: map[types.NamespacedName]error{
-			{Name: "grpc-server-config", Namespace: "open-cluster-management-hub"}: apierrors.NewInternalError(fmt.Errorf("api server unavailable")),
-		},
-	}
+			if tt.createRoute {
+				route := &unstructured.Unstructured{}
+				route.SetGroupVersionKind(schema.GroupVersionKind{
+					Group: "route.openshift.io", Version: "v1", Kind: "Route",
+				})
+				route.SetName("grpc-server")
+				route.SetNamespace("open-cluster-management-hub")
+				if err := cl.Create(context.TODO(), route); err != nil {
+					t.Fatalf("Failed to seed test route: %v", err)
+				}
+			}
 
-	r := &MultiClusterEngineReconciler{
-		Client:        mockCl,
-		Scheme:        scheme,
-		StatusManager: &status.StatusTracker{Client: mockCl},
-	}
+			mockCl := &mockErrorClient{
+				Client:       cl,
+				getErrors:    tt.getErrors,
+				deleteErrors: tt.deleteErrors,
+			}
 
-	_, err := r.ensureNoMaestro(context.TODO(), mce)
-	if err == nil {
-		t.Fatal("Expected error when ConfigMap Get fails")
-	}
-	if !strings.Contains(err.Error(), "failed to get grpc-server-config ConfigMap") {
-		t.Errorf("Expected wrapped error message, got: %v", err)
-	}
-}
+			r := &MultiClusterEngineReconciler{
+				Client:        mockCl,
+				Scheme:        scheme,
+				StatusManager: &status.StatusTracker{Client: mockCl},
+			}
 
-func Test_ensureNoMaestro_ConfigMapDeleteError(t *testing.T) {
-	scheme := runtime.NewScheme()
-	corev1.AddToScheme(scheme)
-	backplanev1.AddToScheme(scheme)
-
-	mce := &backplanev1.MultiClusterEngine{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-mce"},
-		Spec:       backplanev1.MultiClusterEngineSpec{TargetNamespace: "test-ns"},
-	}
-
-	existingCM := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "grpc-server-config",
-			Namespace: "open-cluster-management-hub",
-		},
-	}
-
-	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mce, existingCM).Build()
-	mockCl := &mockErrorClient{
-		Client: cl,
-		deleteErrors: map[types.NamespacedName]error{
-			{Name: "grpc-server-config", Namespace: "open-cluster-management-hub"}: apierrors.NewInternalError(fmt.Errorf("etcd timeout")),
-		},
-	}
-
-	r := &MultiClusterEngineReconciler{
-		Client:        mockCl,
-		Scheme:        scheme,
-		StatusManager: &status.StatusTracker{Client: mockCl},
-	}
-
-	_, err := r.ensureNoMaestro(context.TODO(), mce)
-	if err == nil {
-		t.Fatal("Expected error when ConfigMap Delete fails")
-	}
-	if !strings.Contains(err.Error(), "failed to delete grpc-server-config ConfigMap") {
-		t.Errorf("Expected wrapped error message, got: %v", err)
-	}
-}
-
-func Test_ensureNoMaestro_RouteGetError(t *testing.T) {
-	scheme := runtime.NewScheme()
-	corev1.AddToScheme(scheme)
-	backplanev1.AddToScheme(scheme)
-
-	mce := &backplanev1.MultiClusterEngine{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-mce"},
-		Spec:       backplanev1.MultiClusterEngineSpec{TargetNamespace: "test-ns"},
-	}
-
-	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mce).Build()
-	mockCl := &mockErrorClient{
-		Client: cl,
-		getErrors: map[types.NamespacedName]error{
-			{Name: "grpc-server", Namespace: "open-cluster-management-hub"}: apierrors.NewInternalError(fmt.Errorf("api server unavailable")),
-		},
-	}
-
-	r := &MultiClusterEngineReconciler{
-		Client:        mockCl,
-		Scheme:        scheme,
-		StatusManager: &status.StatusTracker{Client: mockCl},
-	}
-
-	_, err := r.ensureNoMaestro(context.TODO(), mce)
-	if err == nil {
-		t.Fatal("Expected error when Route Get fails")
-	}
-	if !strings.Contains(err.Error(), "failed to get grpc-server Route") {
-		t.Errorf("Expected wrapped error message, got: %v", err)
-	}
-}
-
-func Test_ensureNoMaestro_RouteDeleteError(t *testing.T) {
-	scheme := runtime.NewScheme()
-	corev1.AddToScheme(scheme)
-	backplanev1.AddToScheme(scheme)
-
-	mce := &backplanev1.MultiClusterEngine{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-mce"},
-		Spec:       backplanev1.MultiClusterEngineSpec{TargetNamespace: "test-ns"},
-	}
-
-	existingRoute := &unstructured.Unstructured{}
-	existingRoute.SetGroupVersionKind(schema.GroupVersionKind{
-		Group: "route.openshift.io", Version: "v1", Kind: "Route",
-	})
-	existingRoute.SetName("grpc-server")
-	existingRoute.SetNamespace("open-cluster-management-hub")
-
-	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mce).Build()
-	// Manually create the route in the fake client since unstructured needs special handling
-	if err := cl.Create(context.TODO(), existingRoute); err != nil {
-		t.Fatalf("Failed to create test route: %v", err)
-	}
-
-	mockCl := &mockErrorClient{
-		Client: cl,
-		deleteErrors: map[types.NamespacedName]error{
-			{Name: "grpc-server", Namespace: "open-cluster-management-hub"}: apierrors.NewInternalError(fmt.Errorf("etcd timeout")),
-		},
-	}
-
-	r := &MultiClusterEngineReconciler{
-		Client:        mockCl,
-		Scheme:        scheme,
-		StatusManager: &status.StatusTracker{Client: mockCl},
-	}
-
-	_, err := r.ensureNoMaestro(context.TODO(), mce)
-	if err == nil {
-		t.Fatal("Expected error when Route Delete fails")
-	}
-	if !strings.Contains(err.Error(), "failed to delete grpc-server Route") {
-		t.Errorf("Expected wrapped error message, got: %v", err)
+			_, err := r.ensureNoMaestro(context.TODO(), mce)
+			if err == nil {
+				t.Fatalf("Client error must propagate so the reconciliation loop can retry, but got nil")
+			}
+			if !strings.Contains(err.Error(), tt.wantErrContain) {
+				t.Errorf("Error must wrap upstream failure with context for debugging.\nWant substring: %q\nGot: %v", tt.wantErrContain, err)
+			}
+		})
 	}
 }
